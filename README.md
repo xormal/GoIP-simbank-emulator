@@ -65,6 +65,13 @@ goip-sim-server-full \
 Point the GoIP SIMBank settings at the emulator host over your VPN. For slot 1
 with `SMB_ID=1001`, the expected line id is `100101`.
 
+The GoIP modem sometimes stops part-way through SIM initialisation and does
+not retry on its own. If the modem sends no card command (`STATUS` polls do not
+count) for `GOIP_INIT_STALL_TIMEOUT` seconds after the ATR
+(`--init-stall-timeout`, default `30`), the emulator drops the session and the
+GoIP reconnects with a fresh SIM reset. The check turns off once EF IMSI is
+read or `AUTHENTICATE` runs, until the next reset. `0` disables it.
+
 ## Requirements
 
 - Linux host such as Orange Pi, Raspberry Pi, or x86 mini PC.
