@@ -35,16 +35,19 @@ import logging
 import os
 import signal
 import struct
+import time
 
 try:
     from .goip_sim_server import (
         MAGIC,
         GoipSimServer,
+        ParsedApdu,
         SimCard,
         apdu_warnings,
         decode_apdu_command,
         decode_apdu_response,
         file_name,
+        file_suffix,
         frame,
         hx,
         infer_frame_len,
@@ -57,11 +60,13 @@ except ImportError:
     from goip_sim_server import (
         MAGIC,
         GoipSimServer,
+        ParsedApdu,
         SimCard,
         apdu_warnings,
         decode_apdu_command,
         decode_apdu_response,
         file_name,
+        file_suffix,
         frame,
         hx,
         infer_frame_len,
@@ -80,6 +85,13 @@ C9_SEQ_BASE = 0x0004E608
 # 3s/4s FAIL, 5s/7s WORK -> min ~5s;
 # default 6s (5s + margin). 0 = legacy/broken. Tune via GOIP_ATR_DELAY/--atr-delay.
 ATR_DELAY = float(os.getenv("GOIP_ATR_DELAY", "6"))
+
+# Seconds without SIM-initialisation progress after the ATR before the session
+# is dropped. The GoIP modem sometimes stops mid-initialisation (observed after
+# EF_DIR and after the PIN status check) and the gateway does not always retry
+# the SIM reset by itself; dropping TCP makes it reconnect and start over.
+# 0 disables the watchdog.
+INIT_STALL_TIMEOUT = float(os.getenv("GOIP_INIT_STALL_TIMEOUT", "30"))
 
 FALSEY = {"0", "false", "False", "no", "off", ""}
 
@@ -128,6 +140,71 @@ def c9_blob(seq: int, sche_smb_key: str = SCHE_SMB_KEY) -> bytes:
 def simbank_apdu_blob(sche_smb_key: str, local_id: int, seq: int) -> bytes:
     """Authentic SIMBank->GoIP APDU blob = MD5(SCHE_SMB_KEY + str(seq) + hex(local_id))."""
     return hashlib.md5(f"{sche_smb_key}{_signed32_str(seq)}{local_id:x}".encode()).digest()
+
+
+# ---------------------------------------------------------------------------
+# SIM-initialisation watchdog.
+# ---------------------------------------------------------------------------
+INS_STATUS = 0xF2
+INS_READ_BINARY = 0xB0
+INS_AUTHENTICATE = 0x88
+EF_IMSI_SUFFIX = "6f07"
+
+
+class InitWatchdog:
+    """Detect a GoIP modem that stops part-way through SIM initialisation.
+
+    Armed when the ATR is pushed. Every APDU except STATUS counts as progress
+    (the modem keeps polling STATUS even when initialisation has stalled).
+    Initialisation is complete once the modem reads EF IMSI or runs
+    AUTHENTICATE; after that the watchdog stays off until the next reset, so a
+    modem idling without network coverage is never disconnected.
+    """
+
+    def __init__(self, timeout: float):
+        self.timeout = timeout
+        self.active = False
+        self.last_progress = 0.0
+        self.last_apdu = ""
+
+    def arm(self, now: float) -> None:
+        """Start watching after the ATR was sent."""
+        if self.timeout > 0:
+            self.active = True
+            self.last_progress = now
+            self.last_apdu = "ATR"
+
+    def disarm(self) -> None:
+        """Stop watching, e.g. while a new reset is in progress."""
+        self.active = False
+
+    def on_request(self, apdu: ParsedApdu, now: float) -> None:
+        """Record an APDU from the gateway."""
+        if self.active and apdu.valid and apdu.ins != INS_STATUS:
+            self.last_progress = now
+            self.last_apdu = hx(apdu.raw)
+
+    def on_response(self, apdu: ParsedApdu, response: bytes, selected_file: str | None, now: float) -> bool:
+        """Record the card response; return True when initialisation just completed."""
+        if not self.active or not apdu.valid or len(response) < 2:
+            return False
+        if apdu.ins != INS_STATUS:
+            self.last_progress = now
+        sw1, sw2 = response[-2], response[-1]
+        imsi_read = (
+            apdu.ins == INS_READ_BINARY
+            and (sw1, sw2) == (0x90, 0x00)
+            and file_suffix(selected_file) == EF_IMSI_SUFFIX
+        )
+        authenticated = apdu.ins == INS_AUTHENTICATE and sw1 in {0x61, 0x90}
+        if imsi_read or authenticated:
+            self.active = False
+            return True
+        return False
+
+    def stalled(self, now: float) -> bool:
+        """True when initialisation has made no progress for the timeout."""
+        return self.active and now - self.last_progress >= self.timeout
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +294,11 @@ class FullGoipSimServer:
         atr_delay: float = 6.0,
         sche_smb_key: str = SCHE_SMB_KEY,
         sche_smb_id: int = SCHE_SMB_ID,
+        init_stall_timeout: float = INIT_STALL_TIMEOUT,
     ):
+        if init_stall_timeout < 0:
+            raise ValueError("init stall timeout must be non-negative")
+        self.init_stall_timeout = init_stall_timeout
         self.host = host
         self.port = port
         self.smb_id = smb_id
@@ -280,6 +361,9 @@ class FullGoipSimServer:
         engine: GoipSimServer | None = None
         sent_accept_tail = False
         selected_file = None
+        watchdog = InitWatchdog(self.init_stall_timeout)
+        watch_task = (asyncio.create_task(self.watch_init(watchdog, writer, peer))
+                      if self.init_stall_timeout > 0 else None)
 
         logging.info("tcp connect peer=%s", peer)
         try:
@@ -366,6 +450,7 @@ class FullGoipSimServer:
                         # push the ATR after ATR_DELAY seconds. An instant ATR is
                         # rejected by the GoIP modem (SIM never "ready", no full auth);
                         # a hardware SIMBank reset path naturally introduces delay.
+                        watchdog.disarm()
                         c9_seq_int = C9_SEQ_BASE + slot
                         c9_payload = struct.pack("<I", c9_seq_int) + c9_blob(c9_seq_int, self.sche_smb_key)
                         writer.write(frame(line_id, 0x00C9, 0x0001, c9_payload))
@@ -385,6 +470,7 @@ class FullGoipSimServer:
                             writer.write(frame(line_id, 0x0000, 0x0001, seq + blob + atr))
                             await writer.drain()
                             logging.info("tx slot=%s unsolicited ATR=%s (delay=%ss)", slot, hx(atr), self.atr_delay)
+                            watchdog.arm(time.monotonic())
                         continue
 
                     if pf.command == 0x0001 and pf.msg_type == 0x0002 and self.echo_control:
@@ -411,6 +497,7 @@ class FullGoipSimServer:
                                 )
 
                         parsed_apdu = parse_apdu(apdu)
+                        watchdog.on_request(parsed_apdu, time.monotonic())
                         logging.info(
                             "APDU_REQ slot=%s seq=%s auth=%s raw=%s decode=%s selected=%s",
                             slot, hx(client_seq), hx(client_blob), hx(apdu),
@@ -442,6 +529,9 @@ class FullGoipSimServer:
                         response = engine.compact_ecc_record_for_goip(parsed_apdu, response, selected_file)
                         normalized = engine.normalize_apdu_response(apdu, response, selected_file)
                         engine.update_card_context(parsed_apdu, normalized)
+                        if watchdog.on_response(parsed_apdu, normalized, selected_file, time.monotonic()):
+                            logging.info("INIT complete slot=%s after %s; watchdog off until next reset",
+                                         slot, decode_apdu_command(parsed_apdu, selected_file))
                         wire_response = engine.to_simbank_response(parsed_apdu, normalized)
 
                         seq = engine.next_seq(line_id)
@@ -462,12 +552,29 @@ class FullGoipSimServer:
         except Exception:
             logging.exception("client failure peer=%s line_id=%s slot=%s", peer, line_id, slot)
         finally:
+            if watch_task is not None:
+                watch_task.cancel()
             writer.close()
             try:
                 await writer.wait_closed()
             except Exception:
                 pass
             logging.info("tcp close peer=%s", peer)
+
+    async def watch_init(self, watchdog: InitWatchdog, writer: asyncio.StreamWriter, peer) -> None:
+        """Drop the session when SIM initialisation stalls, so the GoIP reconnects."""
+        interval = min(1.0, self.init_stall_timeout / 4)
+        while True:
+            await asyncio.sleep(interval)
+            if watchdog.stalled(time.monotonic()):
+                logging.warning(
+                    "INIT stalled peer=%s: no SIM-init progress for %ss (last=%s); "
+                    "dropping session so the GoIP reconnects and resets the SIM",
+                    peer, self.init_stall_timeout, watchdog.last_apdu,
+                )
+                watchdog.disarm()
+                writer.transport.abort()
+                return
 
     async def run(self):
         """Start all PC/SC readers and run the TCP listener until SIGINT/SIGTERM."""
@@ -481,9 +588,9 @@ class FullGoipSimServer:
                 logging.error("slot=%s reader index %s failed to connect: %s",
                               slot, eng.card.reader_index, exc)
         logging.info(
-            "FULL emulation: SMB_ID=%s key=%s sign_blobs=%s strict_auth=%s slots=%s",
+            "FULL emulation: SMB_ID=%s key=%s sign_blobs=%s strict_auth=%s init_stall_timeout=%ss slots=%s",
             self.smb_id, "set" if self.smb_key else "(empty)",
-            self.sign_blobs, self.strict_auth,
+            self.sign_blobs, self.strict_auth, self.init_stall_timeout,
             {s: self.engines[s].card.reader_index for s in sorted(self.engines)},
         )
         server = await asyncio.start_server(self.handle_client, self.host, self.port)
@@ -535,6 +642,11 @@ def main():
                    help="Seconds to wait after card reset before pushing the ATR (default 6, "
                         "env GOIP_ATR_DELAY). REQUIRED for full auth — the GoIP modem rejects an "
                         "instant ATR. Measured min ~5s.")
+    p.add_argument("--init-stall-timeout", type=float, default=INIT_STALL_TIMEOUT,
+                   help="Seconds without SIM-initialisation progress after the ATR (STATUS polls "
+                        "do not count) before the session is dropped so the GoIP reconnects. "
+                        "Off once EF IMSI is read or AUTHENTICATE runs. Default 30, 0 disables "
+                        "(env GOIP_INIT_STALL_TIMEOUT).")
     p.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = p.parse_args()
 
@@ -556,6 +668,7 @@ def main():
         atr_delay=args.atr_delay,
         sche_smb_key=args.sche_smb_key,
         sche_smb_id=args.sche_smb_id,
+        init_stall_timeout=args.init_stall_timeout,
     )
     asyncio.run(server.run())
 

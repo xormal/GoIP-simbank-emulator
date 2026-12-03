@@ -33,6 +33,9 @@ Environment=GOIP_READER_MAP=1=0
 # ATR delay (s) after card reset before pushing ATR. REQUIRED for full auth
 # (the GoIP modem rejects an instant ATR). Default 6; tune to find the minimum.
 Environment=GOIP_ATR_DELAY=6
+# Drop the GoIP session when SIM initialisation stalls (no APDU except STATUS
+# for N s before EF IMSI / AUTHENTICATE), so the gateway reconnects. 0 = off.
+Environment=GOIP_INIT_STALL_TIMEOUT=30
 ExecStart=/opt/goip-simbank-remote-sim-emulator/.venv/bin/goip-sim-server-full
 Restart=on-failure
 RestartSec=2

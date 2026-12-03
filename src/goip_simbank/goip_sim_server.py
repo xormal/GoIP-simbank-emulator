@@ -467,7 +467,8 @@ def parse_tlv(raw: bytes, max_depth: int = 4, depth: int = 0):
             pos += n
         value = raw[pos : pos + length]
         pos += length
-        children = parse_tlv(value, max_depth, depth + 1) if depth < max_depth and tag in {0x62, 0x6F, 0xA5, 0xC6} else []
+        # 0x61 is the EF_DIR application template that carries the AID (tag 0x4F).
+        children = parse_tlv(value, max_depth, depth + 1) if depth < max_depth and tag in {0x61, 0x62, 0x6F, 0xA5, 0xC6} else []
         result.append((tag, value, children))
     return result
 
